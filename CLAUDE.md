@@ -149,63 +149,8 @@ needs it — prefer the smallest scoped command):
   :adb-bridge:testDebugUnitTest :wizard:testDebugUnitTest :providers:testDebugUnitTest
   :app-recv:testDegoogleDebugUnitTest :app-recv:testPlayDebugUnitTest
   :app-send:testDegoogleDebugUnitTest :app-send:testPlayDebugUnitTest`.
-- Device-only instrumentation test (`app-recv`'s `ProviderDeviceContractTest`, real
-  `ContentResolver` writes): `scripts/device-contract.sh` — requires an attached/authorized `adb`
-  device, installs the debug APK + test APK, **may take** the SMS role (see below), and restores via
-  a trap on EXIT/INT/TERM. Restore is **verified by re-reading device state, and a failed restore
-  fails the run** — for the role (loud `RESTORE FAILED` naming the holder) and for the calendar
-  permissions alike. `cmd role add-role-holder` and `pm revoke` can both report success without
-  acting, so their exit status is not consulted; only the post-state is. When the post-state cannot
-  be established at all, it does **not** abstain: it hands back to the prior holder if it has one
-  and then drops portage's own claim regardless, because `remove-role-holder <role> <pkg>` NAMES
-  portage — it can only ever remove *our* claim, never a third party's, and the role is exclusive so
-  the take already evicted whoever held it. Ending with nobody holding SMS beats ending with a test
-  app holding it; both are reported loudly, only one leaves a live privilege behind. It **refuses to start** in
-  five cases, all of which used to proceed silently: the current holder can't be read; the holder
-  reads *empty* and a corroborating second read disagrees (empty is the value that selects the
-  branch **removing** the role, so it earns a second opinion a non-empty answer does not need);
-  portage *already* holds the role (the fingerprint of an earlier run killed before its trap —
-  restoring "to portage" would bless the leak permanently; get past it with
-  `PORTAGE_CONTRACT_PRIOR_SMS=<package>`, which takes the *real* prior holder rather than a boolean,
-  so the only way forward is the one that actually gives the device its texting app back — and which
-  rejects portage itself, since naming it rebuilds the very leak the refusal exists to stop); the role
-  read still can't observe the take after ~3s (every role write the script CAN verify goes through
-  `await_role_holder` (the unverifiable branches write, then report they could not confirm), because whether `add`/`remove-role-holder`'s commit is visible to the next
-  `get-role-holders` is a platform timing property this script must not assume — verifying with one
-  immediate read failed in opposite directions at the two sites: on the take it read as "nothing
-  changed" and skipped the restore, on the handback as a spurious RESTORE FAILED); or **SIGINT could not be trapped**
-  on an SMS run —
-  POSIX forbids trapping a signal that was `SIG_IGN` on entry and bash obeys silently, so launching
-  async from a non-job-control shell (`&`, a make recipe, some CI runners) makes Ctrl-C a no-op, and
-  an uninterruptible run must not take the role.
-  **`scripts/test-device-contract-harness.sh` self-tests all of this in CI** by driving the real
-  script against a stub `adb` — no phone needed; it asserts final device state and whether the role
-  was touched at all, not just exit status. Mutation-test it if you change the restore logic; the
-  header records each mutation, which scenario it must turn red, and what is *not*
-  covered; `scripts/mutate.py` is the runner.
-  Never run outside this script (it's destructive-but-self-cleaning, not
-  idempotent standalone). It accepts an optional `'<class>#<method>'` filter, which **narrows** the
-  blast radius — it does not eliminate it:
-  `scripts/device-contract.sh 'com.ventouxlabs.portage.recv.ProviderDeviceContractTest#calendarCreatesAccountLessLocalCalendarAndAcceptsEvents'`.
-  A filter naming a specific `#method` that isn't SMS skips the default-SMS role handoff (a
-  class-only filter does NOT — it still runs the SMS test, so it fails closed and takes the role).
-  What a filtered run **still** does: `install -r` over whatever `app-recv` is on the device, grant
-  and then revoke calendar permissions (`pm revoke` leaves *denied*, not *never-asked* — it can
-  degrade a real user's next calendar import until they re-grant in-app), and run the
-  `@Before`/`@After` contacts/call-log/downloads sweeps for whichever tests are selected.
-  Tests needing a permission the app itself must hold (calendar, #163) are granted via `pm grant`
-  scoped to the current user — deliberately NOT via `adoptShellPermissionIdentity`, which would
-  prove the provider accepts the call from *shell* rather than from portage.
-  **Reading the result:** a JUnit *assumption skip* also prints `OK` and counts toward the test
-  total, so the gate is `grep -q '^OK ('` **plus a non-zero parsed test count** (`OK (0 tests)` is a
-  well-formed filter that named nothing). Against the skip itself, every precondition in the suite
-  goes through one `requireOrAssume` helper: the script passes `-e portage_grants_prepared true`,
-  and under that flag an unmet precondition is a hard failure rather than a skip, because the script
-  has already prepared the device. Hand-runs without the flag keep the skip — so if you invoke
-  `am instrument` yourself, confirm the output reports no assumption failure before treating green
-  as verified. Add new preconditions via `requireOrAssume`, never a bare `assumeTrue`.
-  The script uses your normal `GRADLE_USER_HOME`: an isolated one breaks JDK-17 toolchain
-  resolution on any machine where 17 exists only as Gradle's auto-provisioned JDK.
+- Device-only instrumentation test: `scripts/device-contract.sh` (needs an attached `adb` device, may take the SMS role; destructive, never run its test outside the script). Read `docs/DEVICE-CONTRACT.md` before running or changing it.
+
 - No Robolectric is configured anywhere in the repo — `ContentResolver`-touching code is either
   unit-tested behind a hand-written `Store` seam (see "Provider authoring" below) with no real
   Android framework involved, or left to `ProviderDeviceContractTest` (hardware-only). There is no
@@ -213,49 +158,7 @@ needs it — prefer the smallest scoped command):
 
 ## Provider authoring (undocumented-until-now convention — 12 existing providers follow this)
 
-Every data domain (contacts, calendar, call log, SMS, MMS, settings, wallpaper, sound, bluetooth,
-app-backup-relay, user files, app inventory/APK) follows the same unnamed three-part shape. When
-adding a new domain, replicate it:
-
-1. **`XyzStore` interface** — the only seam allowed to touch Android APIs directly
-   (`ContentResolver`, `PackageManager`, etc.). Never call Android APIs from the export/apply
-   provider itself.
-2. **`AndroidXyzStore`** — the real implementation of that interface, isolated so tests can swap
-   in an in-memory fake (see `MemoryContactsStore` in `LoopbackTransferSmokeTest.kt` for the
-   pattern) instead of touching real content providers.
-3. **`XyzExportProvider` / `XyzApplyProvider`** — pure Kotlin, operate only against the `Store`
-   interface. Two conventions are copy-pasted across every existing provider and MUST be
-   replicated (there is no shared base class enforcing them — `ExportProvider`/`ApplyProvider`
-   are bare interfaces):
-   - `available()` is always `runCatching { store.count() > 0 }.getOrDefault(false)` —
-     permission-denied and genuinely-empty collapse to the same "unavailable" result by design.
-   - `apply()` returns `ItemStatus.WRITE_ERROR` if and only if the input was non-empty but **zero**
-     records made it into the store (permission denial mid-apply, corrupt payload, etc.); partial
-     success is still `ItemStatus.OK`. See `ContactsProviders.kt` / `CallLogProviders.kt` for the
-     reference shape.
-
-**Wiring a new `ItemKind` end-to-end is a manual 4-point checklist — nothing fails at compile time
-if you miss one, it silently degrades to `ItemStatus.UNKNOWN_KIND` at transfer time:**
-1. Add the enum entry in `core-model/src/main/kotlin/com/ventouxlabs/portage/model/Manifest.kt`
-   (`ItemKind`), append-only, with a `wire` string and `Tier`.
-2. Register the export instance in the `listOf(...)` in
-   `app-send/src/main/kotlin/com/ventouxlabs/portage/send/MainActivity.kt`.
-3. Register the apply instance in the `ApplyProviderRegistry(listOf(...))` in
-   `app-recv/src/main/kotlin/com/ventouxlabs/portage/recv/MainActivity.kt`.
-4. Add any new `uses-permission` to `app-send/src/main/AndroidManifest.xml`; if the domain is
-   settings-shaped, add the corresponding entries to `settings-catalog`'s `SettingsAllowlist`
-   (cross-referenced against `docs/prp/settings_allowlist.md`).
-
-Flavor gating (degoogle vs play) for privilege-dependent features is expressed by Gradle
-source-set, not code branches: a `providers/`-level seam interface (e.g. `ApkSilentInstaller`,
-`TierOneGrant`, `RuntimePermissionGranter`) gets a real implementation under
-`app-recv/src/degoogle/...` and a no-op/unavailable stub under `app-recv/src/play/...`. Never add
-a Tier-1/privileged code path directly under `src/main` — it will leak into the play flavor and
-break the CI no-bridge assert.
-
-See `.agent_native/agent_roadmap.md` for the prioritized backlog of gaps in this area (a
-completeness test for the 4-point checklist above, a canonical multi-kind end-to-end test harness,
-and a recorded-session replay fixture format for reproducing bug reports without hardware).
+Before adding a data domain or `ItemKind`, follow `docs/PROVIDER-AUTHORING.md` (manual 4-point wiring checklist; never put privileged code under `src/main`).
 
 ## Known CI-gate rule
 
